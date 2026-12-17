@@ -156,6 +156,7 @@ pub const WsClient = struct {
     io: std.Io,
     stream: std.Io.net.Stream,
     closed: std.atomic.Value(bool) = .init(false),
+    stream_closed: std.atomic.Value(bool) = .init(false),
     write_mutex: std.Io.Mutex = .init,
     read_buf: [16384]u8 = undefined,
     read_pos: usize = 0,
@@ -486,12 +487,20 @@ pub const WsClient = struct {
         }
     }
 
+    /// Shuts down the socket to unblock any concurrent reader thread without closing the fd yet.
+    /// Call `close()` after the reader thread has joined to release the socket fd cleanly.
+    pub fn shutdown(self: *WsClient) void {
+        self.closed.store(true, .release);
+        if (!self.stream_closed.load(.acquire)) {
+            self.stream.shutdown(self.io, .both) catch {};
+        }
+    }
+
     /// Cleanly closes the WebSocket connection and underlying TCP stream.
-    /// Safe to call multiple times or concurrently with a blocked reader.
+    /// Safe to call multiple times.
     pub fn close(self: *WsClient) void {
-        if (self.closed.swap(true, .acq_rel)) return;
-        // Shutdown first to unblock any reader thread, then close socket.
-        self.stream.shutdown(self.io, .both) catch {};
+        self.shutdown();
+        if (self.stream_closed.swap(true, .acq_rel)) return;
         self.stream.close(self.io);
     }
 };

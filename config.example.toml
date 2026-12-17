@@ -14,6 +14,12 @@ chrome_wrapper_user = ""
 chrome_log = "/var/log/zbrowser/chrome.log"
 cdp_port = 9303
 profile_dir = "/var/lib/zbrowser/profile"
+headless = true
+# For always-on headed X11 mode (e.g. VNC interactive login):
+# headless = false
+# display = ":13"
+# keep_warm = true
+display = ""
 lock_file = ""
 
 # Allowed media/file roots for upload, imagegen, and codex workers
@@ -35,6 +41,7 @@ imagegen_reasoning = "low"
 
 # Lifecycle and concurrency limits
 persist = true
+keep_warm = false
 max_tabs = 3
 tab_idle_ms = 300000
 browser_idle_ms = 300000

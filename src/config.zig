@@ -40,6 +40,11 @@ pub fn usageText() []const u8 {
         \\  --chrome-wrapper-user <user>   Optional sudo user for wrapper (env: ZBROWSER_CHROME_WRAPPER_USER)
         \\  --chrome-log <path>            Chrome log file path (env: ZBROWSER_CHROME_LOG)
         \\  --lock-file <path>             Login lock file path (env: ZBROWSER_LOCK_FILE)
+        \\  --headless                     Run Chrome in headless mode (default; env: ZBROWSER_HEADLESS)
+        \\  --no-headless                  Run Chrome headed on X11
+        \\  --display <display>            X11 DISPLAY for headed mode (e.g. :13; env: ZBROWSER_DISPLAY)
+        \\  --keep-warm                    Keep Chrome warm across idle ticks (env: ZBROWSER_KEEP_WARM)
+        \\  --no-keep-warm                 Allow Chrome to stop when idle (default)
         \\  --upload-dir <path>            Allowed upload directory (env: ZBROWSER_UPLOAD_DIR)
         \\  --gen-dir <path>               Generated images directory (env: ZBROWSER_GEN_DIR)
         \\  --persist                      Keep broker running when idle (env: BROKER_PERSIST)
@@ -148,6 +153,7 @@ fn applyEnvOverrides(
     try applyEnvStr(arena, env, "ZBROWSER_CHROME_WRAPPER_USER", &cfg.chrome_wrapper_user);
     try applyEnvStr(arena, env, "ZBROWSER_CHROME_LOG", &cfg.chrome_log);
     try applyEnvStr(arena, env, "ZBROWSER_PROFILE_DIR", &cfg.profile_dir);
+    try applyEnvStr(arena, env, "ZBROWSER_DISPLAY", &cfg.display);
     try applyEnvStr(arena, env, "ZBROWSER_LOCK_FILE", &cfg.lock_file);
     try applyEnvStr(arena, env, "ZBROWSER_UPLOAD_DIR", &cfg.upload_dir);
     try applyEnvStr(arena, env, "ZBROWSER_GEN_DIR", &cfg.gen_dir);
@@ -190,6 +196,12 @@ fn applyEnvOverrides(
     }
     if (env.get("ZBROWSER_BLOCK_PRIVATE_NET")) |v| {
         if (parseBoolStr(v)) |b| cfg.block_private_net = b;
+    }
+    if (env.get("ZBROWSER_HEADLESS")) |v| {
+        if (parseBoolStr(v)) |b| cfg.headless = b;
+    }
+    if (env.get("ZBROWSER_KEEP_WARM")) |v| {
+        if (parseBoolStr(v)) |b| cfg.keep_warm = b;
     }
     if (env.get("ZBROWSER_MAX_TABS")) |v| {
         const trimmed = std.mem.trim(u8, v, " \t\r\n");
@@ -250,6 +262,24 @@ fn applyCliOverrides(
             cfg.chrome_log = try arena.dupe(u8, try takeFlagVal(args, &i, inline_val));
         } else if (std.mem.eql(u8, flag, "--lock-file")) {
             cfg.lock_file = try arena.dupe(u8, try takeFlagVal(args, &i, inline_val));
+        } else if (std.mem.eql(u8, flag, "--display")) {
+            cfg.display = try arena.dupe(u8, try takeFlagVal(args, &i, inline_val));
+        } else if (std.mem.eql(u8, flag, "--headless")) {
+            if (inline_val) |v| {
+                cfg.headless = parseBoolStr(v) orelse return error.InvalidValue;
+            } else {
+                cfg.headless = true;
+            }
+        } else if (std.mem.eql(u8, flag, "--no-headless")) {
+            cfg.headless = false;
+        } else if (std.mem.eql(u8, flag, "--keep-warm")) {
+            if (inline_val) |v| {
+                cfg.keep_warm = parseBoolStr(v) orelse return error.InvalidValue;
+            } else {
+                cfg.keep_warm = true;
+            }
+        } else if (std.mem.eql(u8, flag, "--no-keep-warm")) {
+            cfg.keep_warm = false;
         } else if (std.mem.eql(u8, flag, "--upload-dir")) {
             cfg.upload_dir = try arena.dupe(u8, try takeFlagVal(args, &i, inline_val));
         } else if (std.mem.eql(u8, flag, "--gen-dir")) {
@@ -511,6 +541,12 @@ fn applyTomlKey(
         } else return error.InvalidToml;
     } else if (std.mem.eql(u8, key, "profile_dir")) {
         if (val == .string) cfg.profile_dir = val.string else return error.InvalidToml;
+    } else if (std.mem.eql(u8, key, "headless")) {
+        if (val == .boolean) cfg.headless = val.boolean else return error.InvalidToml;
+    } else if (std.mem.eql(u8, key, "display")) {
+        if (val == .string) cfg.display = val.string else return error.InvalidToml;
+    } else if (std.mem.eql(u8, key, "keep_warm")) {
+        if (val == .boolean) cfg.keep_warm = val.boolean else return error.InvalidToml;
     } else if (std.mem.eql(u8, key, "lock_file")) {
         if (val == .string) cfg.lock_file = val.string else return error.InvalidToml;
     } else if (std.mem.eql(u8, key, "upload_dir")) {
@@ -674,4 +710,57 @@ test "config parses multiline TOML arrays and escapes" {
     try std.testing.expectEqualStrings("/data/b", cfg.codex_roots[1]);
     try std.testing.expect(!cfg.readonly_social);
     try std.testing.expectEqual(@as(usize, 25_000), cfg.text_max);
+}
+
+test "config parses headed X11 and keep_warm TOML options with backward-compatible defaults" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // Defaults remain headless=true, display="", keep_warm=false
+    var default_env = std.process.Environ.Map.init(alloc);
+    defer default_env.deinit();
+    var defaults = try load(alloc, io, &.{}, &default_env);
+    defer defaults.deinit();
+    try std.testing.expect(defaults.config.headless);
+    try std.testing.expectEqualStrings("", defaults.config.display);
+    try std.testing.expect(!defaults.config.keep_warm);
+
+    // TOML parsing of headless = false, display = ":13", keep_warm = true
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var cfg: types.BrokerConfig = .{};
+    try parseTomlInto(arena.allocator(),
+        \\headless = false
+        \\display = ":13"
+        \\keep_warm = true
+    , &cfg);
+
+    try std.testing.expect(!cfg.headless);
+    try std.testing.expectEqualStrings(":13", cfg.display);
+    try std.testing.expect(cfg.keep_warm);
+
+    // Env and CLI override precedence
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("ZBROWSER_HEADLESS", "false");
+    try env.put("ZBROWSER_DISPLAY", ":14");
+    try env.put("ZBROWSER_KEEP_WARM", "true");
+
+    var env_loaded = try load(alloc, io, &.{}, &env);
+    defer env_loaded.deinit();
+    try std.testing.expect(!env_loaded.config.headless);
+    try std.testing.expectEqualStrings(":14", env_loaded.config.display);
+    try std.testing.expect(env_loaded.config.keep_warm);
+
+    const cli_args = [_][]const u8{
+        "--headless",
+        "--display",
+        ":15",
+        "--no-keep-warm",
+    };
+    var cli_loaded = try load(alloc, io, &cli_args, &env);
+    defer cli_loaded.deinit();
+    try std.testing.expect(cli_loaded.config.headless);
+    try std.testing.expectEqualStrings(":15", cli_loaded.config.display);
+    try std.testing.expect(!cli_loaded.config.keep_warm);
 }

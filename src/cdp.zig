@@ -54,6 +54,7 @@ pub const BrowserManager = struct {
 
     tabs_mutex: std.Io.Mutex = .init,
     tabs: std.ArrayList(Tab) = .empty,
+    anchor_target_id: ?[]u8 = null,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -77,6 +78,10 @@ pub const BrowserManager = struct {
             self.allocator.free(t.session_id);
         }
         self.tabs.deinit(self.allocator);
+        if (self.anchor_target_id) |aid| {
+            self.allocator.free(aid);
+            self.anchor_target_id = null;
+        }
         self.tabs_mutex.unlock(self.io);
 
         self.pending_mutex.lockUncancelable(self.io);
@@ -238,59 +243,11 @@ pub const BrowserManager = struct {
         defer self.allocator.free(port_flag);
 
         // 5. Build spawn argv (wrapper via sudo if configured, otherwise chrome_bin directly)
-        var argv: std.ArrayList([]const u8) = .empty;
+        var argv = try buildChromeLaunchArgv(self.allocator, self.cfg, user_data_flag, port_flag, ua_flag);
         defer argv.deinit(self.allocator);
 
-        if (self.cfg.chrome_wrapper.len > 0) {
-            if (self.cfg.chrome_wrapper_user.len > 0) {
-                try argv.appendSlice(self.allocator, &.{
-                    "/usr/bin/sudo",
-                    "-u",
-                    self.cfg.chrome_wrapper_user,
-                    self.cfg.chrome_wrapper,
-                    self.cfg.profile_dir,
-                    self.cfg.out_dir,
-                });
-            } else {
-                try argv.appendSlice(self.allocator, &.{
-                    self.cfg.chrome_wrapper,
-                    self.cfg.profile_dir,
-                    self.cfg.out_dir,
-                });
-            }
-        } else {
-            try argv.append(self.allocator, self.cfg.chrome_bin);
-        }
-
-        try argv.appendSlice(self.allocator, &.{
-            "--headless=new",
-            "--no-sandbox",
-            user_data_flag,
-            port_flag,
-            "--remote-debugging-address=127.0.0.1",
-            "--password-store=basic",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-            "--renderer-process-limit=3",
-            "--js-flags=--max-old-space-size=256",
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--disable-default-apps",
-            "--disable-extensions",
-            "--disable-sync",
-            "--disable-background-networking",
-            "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication",
-            "--window-size=1280,900",
-            "--lang=ru-RU",
-            ua_flag,
-            "--disable-blink-features=AutomationControlled",
-            "about:blank",
-        });
-
-        var child_env = std.process.Environ.Map.init(self.allocator);
+        var child_env = try buildChromeEnv(self.allocator, self.cfg);
         defer child_env.deinit();
-        try child_env.put("PATH", "/usr/bin:/bin");
-        try child_env.put("HOME", self.cfg.profile_dir);
 
         const log_file = self.openRotatedChromeLog();
         defer if (log_file) |f| f.close(self.io);
@@ -373,12 +330,70 @@ pub const BrowserManager = struct {
         } else |_| {}
     }
 
+    fn needsAnchorTab(self: *const BrowserManager) bool {
+        return self.cfg.keep_warm or !self.cfg.headless;
+    }
+
+    fn hasAnchorTab(self: *BrowserManager) bool {
+        self.tabs_mutex.lockUncancelable(self.io);
+        defer self.tabs_mutex.unlock(self.io);
+        return self.anchor_target_id != null;
+    }
+
+    fn setAnchorTab(self: *BrowserManager, target_id: []const u8) void {
+        const copy = self.allocator.dupe(u8, target_id) catch return;
+        self.tabs_mutex.lockUncancelable(self.io);
+        if (self.anchor_target_id) |old| {
+            self.allocator.free(old);
+        }
+        self.anchor_target_id = copy;
+        self.tabs_mutex.unlock(self.io);
+    }
+
+    fn clearAnchorTabIfMatches(self: *BrowserManager, target_id: []const u8) void {
+        self.tabs_mutex.lockUncancelable(self.io);
+        if (self.anchor_target_id) |aid| {
+            if (std.mem.eql(u8, aid, target_id)) {
+                self.allocator.free(aid);
+                self.anchor_target_id = null;
+            }
+        }
+        self.tabs_mutex.unlock(self.io);
+    }
+
+    /// Ensures Chrome has an anchor `about:blank` page target when running headed or
+    /// `keep_warm`, so closing all bot-managed tabs never exits the Chrome process.
+    fn ensureAnchorTab(self: *BrowserManager) void {
+        if (!self.needsAnchorTab() or !self.isConnected()) return;
+        if (self.hasAnchorTab()) return;
+
+        const create_res = self.sendCommandAlloc(
+            self.allocator,
+            null,
+            "Target.createTarget",
+            "{\"url\":\"about:blank\"}",
+            5_000,
+        ) catch return;
+        defer self.allocator.free(create_res);
+
+        const tid = extractJsonStringFieldAlloc(self.allocator, create_res, "targetId") catch return;
+        self.tabs_mutex.lockUncancelable(self.io);
+        if (self.anchor_target_id) |old| {
+            self.allocator.free(old);
+        }
+        self.anchor_target_id = tid;
+        self.tabs_mutex.unlock(self.io);
+    }
+
     fn closeInitialBlankTargets(self: *BrowserManager, targets_json: []const u8) void {
         var parsed = std.json.parseFromSlice(std.json.Value, self.allocator, targets_json, .{}) catch return;
         defer parsed.deinit();
         if (parsed.value != .object) return;
         const infos = parsed.value.object.get("targetInfos") orelse return;
         if (infos != .array) return;
+
+        const keep_anchor = self.needsAnchorTab();
+        var kept_anchor = false;
 
         for (infos.array.items) |item| {
             if (item != .object) continue;
@@ -388,6 +403,11 @@ pub const BrowserManager = struct {
             if (std.mem.eql(u8, kind, "page") and
                 (std.mem.eql(u8, url, "about:blank") or url.len == 0))
             {
+                if (keep_anchor and !kept_anchor) {
+                    self.setAnchorTab(tid);
+                    kept_anchor = true;
+                    continue;
+                }
                 if (buildSingleStringParam(self.allocator, "targetId", tid)) |params| {
                     defer self.allocator.free(params);
                     if (self.sendCommandAlloc(self.allocator, null, "Target.closeTarget", params, 3_000)) |r| {
@@ -395,6 +415,10 @@ pub const BrowserManager = struct {
                     } else |_| {}
                 } else |_| {}
             }
+        }
+
+        if (keep_anchor and !kept_anchor) {
+            self.ensureAnchorTab();
         }
     }
 
@@ -472,13 +496,14 @@ pub const BrowserManager = struct {
 
     fn cleanupDisconnectedHandles(self: *BrowserManager) void {
         if (self.ws_client) |c| {
-            c.close();
+            c.shutdown();
         }
         if (self.reader_thread) |t| {
             t.join();
             self.reader_thread = null;
         }
         if (self.ws_client) |c| {
+            c.close();
             self.allocator.destroy(c);
             self.ws_client = null;
         }
@@ -495,26 +520,31 @@ pub const BrowserManager = struct {
         self.connected.store(false, .release);
 
         if (self.ws_client) |c| {
-            c.close();
+            c.shutdown();
         }
         if (self.reader_thread) |t| {
             t.join();
             self.reader_thread = null;
         }
         if (self.ws_client) |c| {
+            c.close();
             self.allocator.destroy(c);
             self.ws_client = null;
         }
 
         self.failAllPending("browser stopped");
 
-        // Clear tracked tabs
+        // Clear tracked tabs and anchor target
         self.tabs_mutex.lockUncancelable(self.io);
         for (self.tabs.items) |t| {
             self.allocator.free(t.target_id);
             self.allocator.free(t.session_id);
         }
         self.tabs.clearRetainingCapacity();
+        if (self.anchor_target_id) |aid| {
+            self.allocator.free(aid);
+            self.anchor_target_id = null;
+        }
         self.tabs_mutex.unlock(self.io);
 
         // Terminate Chrome child gracefully (SIGTERM -> 1.5s -> SIGKILL)
@@ -570,10 +600,14 @@ pub const BrowserManager = struct {
         self.connected.store(false, .release);
         self.failAllPending("cdp connection closed");
 
-        // Mark all open tabs as closed
+        // Mark all open tabs as closed and drop stale anchor target ID
         self.tabs_mutex.lockUncancelable(self.io);
         for (self.tabs.items) |*t| {
             t.closed = true;
+        }
+        if (self.anchor_target_id) |aid| {
+            self.allocator.free(aid);
+            self.anchor_target_id = null;
         }
         self.tabs_mutex.unlock(self.io);
 
@@ -630,6 +664,7 @@ pub const BrowserManager = struct {
                 if (pv == .object) {
                     if (getJsonString(pv.object, "targetId")) |tid| {
                         self.markTabClosedByTarget(tid);
+                        self.clearAnchorTabIfMatches(tid);
                     }
                 }
             }
@@ -1029,6 +1064,9 @@ pub const BrowserManager = struct {
 
         if (removed_tab) |t| {
             if (!t.closed) {
+                if (self.needsAnchorTab()) {
+                    self.ensureAnchorTab();
+                }
                 self.closeTargetBestEffort(t.target_id);
             }
             self.allocator.free(t.target_id);
@@ -1054,8 +1092,13 @@ pub const BrowserManager = struct {
         self.tabs.clearRetainingCapacity();
         self.tabs_mutex.unlock(self.io);
 
+        var ensured_anchor = false;
         for (snapshot.items) |t| {
             if (!t.closed) {
+                if (self.needsAnchorTab() and !ensured_anchor) {
+                    self.ensureAnchorTab();
+                    ensured_anchor = true;
+                }
                 self.closeTargetBestEffort(t.target_id);
             }
             self.allocator.free(t.target_id);
@@ -1135,6 +1178,85 @@ pub const BrowserManager = struct {
         }
     }
 };
+
+/// Builds the Chrome launch argv list (including optional wrapper/sudo prefix).
+/// Returned slices borrow from `cfg`, static literals, and the flag parameters.
+pub fn buildChromeLaunchArgv(
+    allocator: std.mem.Allocator,
+    cfg: types.BrokerConfig,
+    user_data_flag: []const u8,
+    port_flag: []const u8,
+    ua_flag: []const u8,
+) !std.ArrayList([]const u8) {
+    var argv: std.ArrayList([]const u8) = .empty;
+    errdefer argv.deinit(allocator);
+
+    if (cfg.chrome_wrapper.len > 0) {
+        if (cfg.chrome_wrapper_user.len > 0) {
+            try argv.appendSlice(allocator, &.{
+                "/usr/bin/sudo",
+                "-u",
+                cfg.chrome_wrapper_user,
+                cfg.chrome_wrapper,
+                cfg.profile_dir,
+                cfg.out_dir,
+            });
+        } else {
+            try argv.appendSlice(allocator, &.{
+                cfg.chrome_wrapper,
+                cfg.profile_dir,
+                cfg.out_dir,
+            });
+        }
+    } else {
+        try argv.append(allocator, cfg.chrome_bin);
+    }
+
+    if (cfg.headless) {
+        try argv.append(allocator, "--headless=new");
+    } else {
+        try argv.append(allocator, "--ozone-platform=x11");
+    }
+
+    try argv.appendSlice(allocator, &.{
+        "--no-sandbox",
+        user_data_flag,
+        port_flag,
+        "--remote-debugging-address=127.0.0.1",
+        "--password-store=basic",
+        "--disable-dev-shm-usage",
+        "--disable-gpu",
+        "--renderer-process-limit=3",
+        "--js-flags=--max-old-space-size=256",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-default-apps",
+        "--disable-extensions",
+        "--disable-component-extensions-with-background-pages",
+        "--disable-sync",
+        "--disable-background-networking",
+        "--disable-features=Translate,MediaRouter,OptimizationHints,AutofillServerCommunication",
+        if (cfg.headless) "--window-size=1280,900" else "--window-size=1280,800",
+        "--lang=ru-RU",
+        ua_flag,
+        "--disable-blink-features=AutomationControlled",
+        "about:blank",
+    });
+
+    return argv;
+}
+
+/// Builds the child environment map for launching Chrome.
+pub fn buildChromeEnv(allocator: std.mem.Allocator, cfg: types.BrokerConfig) !std.process.Environ.Map {
+    var child_env = std.process.Environ.Map.init(allocator);
+    errdefer child_env.deinit();
+    try child_env.put("PATH", "/usr/bin:/bin");
+    try child_env.put("HOME", cfg.profile_dir);
+    if (!cfg.headless and cfg.display.len > 0) {
+        try child_env.put("DISPLAY", cfg.display);
+    }
+    return child_env;
+}
 
 fn deletePathBestEffort(io: std.Io, path: []const u8) void {
     std.Io.Dir.cwd().deleteTree(io, path) catch {
@@ -1545,4 +1667,285 @@ test "BrowserManager mock CDP RPC, tab LRU/reap, Fetch interception, dialog dism
     try std.testing.expectEqual(@as(usize, 0), bm.openTabCount());
 
     _ = &cfg;
+}
+
+fn argvContains(items: []const []const u8, needle: []const u8) bool {
+    for (items) |arg| {
+        if (std.mem.eql(u8, arg, needle)) return true;
+    }
+    return false;
+}
+
+test "buildChromeLaunchArgv and buildChromeEnv for headless and headed X11 modes" {
+    const alloc = std.testing.allocator;
+
+    // 1. Headless mode (default)
+    {
+        const cfg: types.BrokerConfig = .{
+            .chrome_bin = "/usr/bin/chromium",
+            .profile_dir = "/var/lib/zbrowser/profile",
+            .headless = true,
+            .display = ":13",
+        };
+        var argv = try buildChromeLaunchArgv(
+            alloc,
+            cfg,
+            "--user-data-dir=/var/lib/zbrowser/profile",
+            "--remote-debugging-port=9303",
+            "--user-agent=TestUA",
+        );
+        defer argv.deinit(alloc);
+
+        try std.testing.expect(argvContains(argv.items, "--headless=new"));
+        try std.testing.expect(!argvContains(argv.items, "--ozone-platform=x11"));
+        try std.testing.expect(argvContains(argv.items, "--disable-component-extensions-with-background-pages"));
+        try std.testing.expect(argvContains(argv.items, "--window-size=1280,900"));
+
+        var env = try buildChromeEnv(alloc, cfg);
+        defer env.deinit();
+        try std.testing.expect(env.get("DISPLAY") == null);
+    }
+
+    // 2. Headed X11 mode with display
+    {
+        const cfg: types.BrokerConfig = .{
+            .chrome_bin = "/usr/bin/chromium",
+            .profile_dir = "/var/lib/zbrowser/profile",
+            .headless = false,
+            .display = ":13",
+            .keep_warm = true,
+        };
+        var argv = try buildChromeLaunchArgv(
+            alloc,
+            cfg,
+            "--user-data-dir=/var/lib/zbrowser/profile",
+            "--remote-debugging-port=9303",
+            "--user-agent=TestUA",
+        );
+        defer argv.deinit(alloc);
+
+        try std.testing.expect(!argvContains(argv.items, "--headless=new"));
+        try std.testing.expect(argvContains(argv.items, "--ozone-platform=x11"));
+        try std.testing.expect(argvContains(argv.items, "--disable-component-extensions-with-background-pages"));
+        try std.testing.expect(argvContains(argv.items, "--window-size=1280,800"));
+
+        var env = try buildChromeEnv(alloc, cfg);
+        defer env.deinit();
+        try std.testing.expectEqualStrings(":13", env.get("DISPLAY").?);
+    }
+
+    // 3. Headed X11 mode without display does not set DISPLAY
+    {
+        const cfg: types.BrokerConfig = .{
+            .headless = false,
+            .display = "",
+        };
+        var env = try buildChromeEnv(alloc, cfg);
+        defer env.deinit();
+        try std.testing.expect(env.get("DISPLAY") == null);
+    }
+}
+
+test "headed/keep_warm preserves anchor about:blank tab across initial cleanup, idle reap, and anchor recovery" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    const bind_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var server = try bind_addr.listen(io, .{ .reuse_address = true });
+    defer server.deinit(io);
+    const port = server.socket.address.getPort();
+
+    const MockAnchorServer = struct {
+        srv: *std.Io.net.Server,
+        io: std.Io,
+        alloc: std.mem.Allocator,
+        closed_b1: std.atomic.Value(bool) = .init(false),
+        closed_b2: std.atomic.Value(bool) = .init(false),
+        closed_t1: std.atomic.Value(bool) = .init(false),
+        closed_t2: std.atomic.Value(bool) = .init(false),
+        anchor_recreated_before_t2_close: std.atomic.Value(bool) = .init(false),
+        target_seq: u32 = 0,
+        created_count: std.atomic.Value(u32) = .init(0),
+
+        fn sendServerText(ctx: *@This(), w: *std.Io.Writer, text: []const u8) !void {
+            const frame = try ws.encodeFrameAlloc(ctx.alloc, true, .text, text, null);
+            defer ctx.alloc.free(frame);
+            try w.writeAll(frame);
+            try w.flush();
+        }
+
+        fn readClientText(ctx: *@This(), r: *std.Io.Reader) ![]u8 {
+            var hdr2: [2]u8 = undefined;
+            try r.readSliceAll(&hdr2);
+            const masked = (hdr2[1] & 0x80) != 0;
+            const len7 = hdr2[1] & 0x7F;
+            var plen: usize = len7;
+            if (len7 == 126) {
+                var e2: [2]u8 = undefined;
+                try r.readSliceAll(&e2);
+                plen = std.mem.readInt(u16, &e2, .big);
+            } else if (len7 == 127) {
+                var e8: [8]u8 = undefined;
+                try r.readSliceAll(&e8);
+                plen = @intCast(std.mem.readInt(u64, &e8, .big));
+            }
+            var mask: [4]u8 = .{ 0, 0, 0, 0 };
+            if (masked) try r.readSliceAll(&mask);
+            const buf = try ctx.alloc.alloc(u8, plen);
+            errdefer ctx.alloc.free(buf);
+            try r.readSliceAll(buf);
+            if (masked) ws.applyMask(buf, mask);
+            return buf;
+        }
+
+        fn run(ctx: *@This()) void {
+            var stream = ctx.srv.accept(ctx.io) catch return;
+            defer stream.close(ctx.io);
+
+            var rbuf: [8192]u8 = undefined;
+            var s_reader = stream.reader(ctx.io, &rbuf);
+            const r = &s_reader.interface;
+
+            var ws_key_buf: [64]u8 = undefined;
+            var ws_key_len: usize = 0;
+            while (true) {
+                const line_raw = (r.takeDelimiter('\n') catch return) orelse return;
+                const line = std.mem.trimEnd(u8, line_raw, "\r");
+                if (line.len == 0) break;
+                if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                    const name = std.mem.trim(u8, line[0..colon], " \t");
+                    const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                    if (std.ascii.eqlIgnoreCase(name, "Sec-WebSocket-Key") and val.len <= ws_key_buf.len) {
+                        @memcpy(ws_key_buf[0..val.len], val);
+                        ws_key_len = val.len;
+                    }
+                }
+            }
+
+            var accept_buf: [28]u8 = undefined;
+            const accept = ws.computeAcceptKey(ws_key_buf[0..ws_key_len], &accept_buf);
+
+            var wbuf: [8192]u8 = undefined;
+            var s_writer = stream.writer(ctx.io, &wbuf);
+            const w = &s_writer.interface;
+
+            w.print(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+                .{accept},
+            ) catch return;
+            w.flush() catch return;
+
+            while (true) {
+                const msg = ctx.readClientText(r) catch break;
+                defer ctx.alloc.free(msg);
+
+                var parsed = std.json.parseFromSlice(std.json.Value, ctx.alloc, msg, .{}) catch continue;
+                defer parsed.deinit();
+                if (parsed.value != .object) continue;
+                const obj = parsed.value.object;
+                const id_val = obj.get("id") orelse continue;
+                if (id_val != .integer) continue;
+                const id = id_val.integer;
+                const method = getJsonString(obj, "method") orelse continue;
+
+                if (std.mem.eql(u8, method, "Target.closeTarget")) {
+                    if (obj.get("params")) |pv| {
+                        if (pv == .object) {
+                            const tid = getJsonString(pv.object, "targetId") orelse "";
+                            if (std.mem.eql(u8, tid, "B1")) ctx.closed_b1.store(true, .release);
+                            if (std.mem.eql(u8, tid, "B2")) ctx.closed_b2.store(true, .release);
+                            if (std.mem.eql(u8, tid, "T1")) ctx.closed_t1.store(true, .release);
+                            if (std.mem.eql(u8, tid, "T2")) {
+                                // By the time T2 closes (after B1 was destroyed), T3 anchor must have been created first.
+                                if (ctx.created_count.load(.acquire) >= 3) {
+                                    ctx.anchor_recreated_before_t2_close.store(true, .release);
+                                }
+                                ctx.closed_t2.store(true, .release);
+                            }
+                        }
+                    }
+                    const resp = std.fmt.allocPrint(ctx.alloc, "{{\"id\":{d},\"result\":{{\"success\":true}}}}", .{id}) catch break;
+                    defer ctx.alloc.free(resp);
+                    ctx.sendServerText(w, resp) catch break;
+                } else if (std.mem.eql(u8, method, "Target.createTarget")) {
+                    ctx.target_seq += 1;
+                    _ = ctx.created_count.fetchAdd(1, .acq_rel);
+                    const resp = std.fmt.allocPrint(ctx.alloc, "{{\"id\":{d},\"result\":{{\"targetId\":\"T{d}\"}}}}", .{ id, ctx.target_seq }) catch break;
+                    defer ctx.alloc.free(resp);
+                    ctx.sendServerText(w, resp) catch break;
+                } else if (std.mem.eql(u8, method, "Target.attachToTarget")) {
+                    const resp = std.fmt.allocPrint(ctx.alloc, "{{\"id\":{d},\"result\":{{\"sessionId\":\"S{d}\"}}}}", .{ id, ctx.target_seq }) catch break;
+                    defer ctx.alloc.free(resp);
+                    ctx.sendServerText(w, resp) catch break;
+                } else if (std.mem.eql(u8, method, "Test.destroyAnchor")) {
+                    ctx.sendServerText(w,
+                        \\{"method":"Target.targetDestroyed","params":{"targetId":"B1"}}
+                    ) catch break;
+                    const resp = std.fmt.allocPrint(ctx.alloc, "{{\"id\":{d},\"result\":{{}}}}", .{id}) catch break;
+                    defer ctx.alloc.free(resp);
+                    ctx.sendServerText(w, resp) catch break;
+                } else {
+                    const resp = std.fmt.allocPrint(ctx.alloc, "{{\"id\":{d},\"result\":{{}}}}", .{id}) catch break;
+                    defer ctx.alloc.free(resp);
+                    ctx.sendServerText(w, resp) catch break;
+                }
+            }
+        }
+    };
+
+    var mock = MockAnchorServer{ .srv = &server, .io = io, .alloc = alloc };
+    const th = try std.Thread.spawn(.{}, MockAnchorServer.run, .{&mock});
+    defer th.join();
+
+    var guard = security.DnsGuard.init(alloc, io);
+    defer guard.deinit();
+
+    const cfg: types.BrokerConfig = .{
+        .profile_dir = "",
+        .out_dir = "",
+        .headless = false,
+        .display = ":13",
+        .keep_warm = true,
+        .max_tabs = 3,
+        .tab_idle_ms = 1000,
+    };
+
+    var bm = try BrowserManager.init(alloc, io, cfg, &guard);
+    defer bm.deinit();
+
+    try bm.attachWsAndStartReader("127.0.0.1", port, "/devtools/browser/mock");
+
+    // Initial blank targets: B1 should be kept as anchor, extra B2 should be closed
+    bm.closeInitialBlankTargets(
+        \\{"targetInfos":[{"targetId":"B1","type":"page","url":"about:blank"},{"targetId":"B2","type":"page","url":"about:blank"}]}
+    );
+    try std.testing.expect(!mock.closed_b1.load(.acquire));
+    try std.testing.expect(mock.closed_b2.load(.acquire));
+    try std.testing.expect(bm.hasAnchorTab());
+
+    // Open work tab T1, then reap idle tabs -> T1 closes while anchor B1 stays alive
+    _ = try bm.newTab();
+    try std.testing.expectEqual(@as(usize, 1), bm.openTabCount());
+    bm.reapIdleTabs(bm.nowMs() + 10_000);
+    try std.testing.expectEqual(@as(usize, 0), bm.openTabCount());
+    try std.testing.expect(mock.closed_t1.load(.acquire));
+    try std.testing.expect(!mock.closed_b1.load(.acquire));
+    try std.testing.expect(bm.hasAnchorTab());
+
+    // Open work tab T2, simulate user closing anchor B1 via VNC, then reap T2 ->
+    // BrowserManager must create a replacement anchor tab (T3) BEFORE closing T2.
+    _ = try bm.newTab();
+    const ack = try bm.sendCommandAlloc(alloc, null, "Test.destroyAnchor", "{}", 5_000);
+    alloc.free(ack);
+    var wait_i: usize = 0;
+    while (wait_i < 40 and bm.hasAnchorTab()) : (wait_i += 1) {
+        bm.sleepMs(10);
+    }
+    try std.testing.expect(!bm.hasAnchorTab());
+
+    bm.reapIdleTabs(bm.nowMs() + 10_000);
+    try std.testing.expectEqual(@as(usize, 0), bm.openTabCount());
+    try std.testing.expect(mock.closed_t2.load(.acquire));
+    try std.testing.expect(mock.anchor_recreated_before_t2_close.load(.acquire));
+    try std.testing.expect(bm.hasAnchorTab());
 }

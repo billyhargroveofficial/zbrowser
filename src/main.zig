@@ -85,13 +85,19 @@ pub fn main(init: std.process.Init) !void {
     var last_request_ms = nowMs(io);
     var last_housekeeping_ms = last_request_ms;
 
-    logStderr(io, "zbrowser v{s} started (req_dir={s}, out_dir={s}, cdp_port={d}, persist={})\n", .{
+    logStderr(io, "zbrowser v{s} started (req_dir={s}, out_dir={s}, cdp_port={d}, persist={}, headless={}, keep_warm={})\n", .{
         zbrowser.config.version,
         cfg.req_dir,
         cfg.out_dir,
         cfg.cdp_port,
         cfg.persist,
+        cfg.headless,
+        cfg.keep_warm,
     });
+
+    if (cfg.keep_warm) {
+        ensureWarmBrowser(io, cfg, &browser);
+    }
 
     while (!shutdown_requested.load(.acquire)) {
         processQueueTick(allocator, io, cfg, &action_ctx, &pool, &last_request_ms);
@@ -338,12 +344,17 @@ fn runHousekeeping(
 
     const effective_last = @max(last_request_ms, pool.lastActivityMs());
 
-    if (browser.isConnected() and now - last_request_ms > cfg.browser_idle_ms) {
+    if (cfg.keep_warm) {
+        if (!browser.isConnected() and !shutdown_requested.load(.acquire)) {
+            ensureWarmBrowser(io, cfg, browser);
+        }
+    } else if (browser.isConnected() and now - last_request_ms > cfg.browser_idle_ms) {
         logStderr(io, "zbrowser: browser idle, stopping\n", .{});
         browser.stopBrowser();
     }
 
     if (!cfg.persist and
+        !cfg.keep_warm and
         !browser.isConnected() and
         !pool.isBusy() and
         now - effective_last > cfg.broker_idle_ms and
@@ -353,6 +364,27 @@ fn runHousekeeping(
     }
 
     return false;
+}
+
+fn fileExists(io: std.Io, path: []const u8) bool {
+    if (path.len == 0) return false;
+    _ = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
+    return true;
+}
+
+fn ensureWarmBrowser(
+    io: std.Io,
+    cfg: zbrowser.types.BrokerConfig,
+    browser: *zbrowser.cdp.BrowserManager,
+) void {
+    if (!cfg.keep_warm) return;
+    if (browser.isConnected()) return;
+    if (cfg.lock_file.len > 0 and fileExists(io, cfg.lock_file)) return;
+
+    logStderr(io, "zbrowser: keep_warm starting browser\n", .{});
+    browser.ensureBrowser() catch |err| {
+        logStderr(io, "zbrowser: keep_warm ensureBrowser failed: {s}\n", .{@errorName(err)});
+    };
 }
 
 pub fn cleanupDirByTtl(
@@ -462,6 +494,7 @@ fn writeStderr(io: std.Io, data: []const u8) void {
 }
 
 fn logStderr(io: std.Io, comptime fmt: []const u8, args: anytype) void {
+    if (builtin.is_test) return;
     var buf: [512]u8 = undefined;
     const msg = std.fmt.bufPrint(&buf, fmt, args) catch return;
     writeStderr(io, msg);
@@ -508,4 +541,88 @@ test "reqDirSafe accepts real directory and rejects symlink" {
     const link_path = base ++ "/link_req";
     try std.Io.Dir.cwd().symLink(io, canonical_req, link_path, .{ .is_directory = true });
     try std.testing.expect(!reqDirSafe(alloc, io, link_path, ""));
+}
+
+test "runHousekeeping skips browser idle stop when keep_warm is true and honors lock_file" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "login.lock", .data = "locked" });
+    const abs_dir = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(abs_dir);
+    const lock_path = try std.fs.path.join(alloc, &.{ abs_dir, "login.lock" });
+    defer alloc.free(lock_path);
+
+    var guard = zbrowser.security.DnsGuard.init(alloc, io);
+    defer guard.deinit();
+
+    // 1. Connected + keep_warm=true past browser_idle_ms -> stays connected and does not exit
+    {
+        const cfg: zbrowser.types.BrokerConfig = .{
+            .req_dir = "",
+            .out_dir = "",
+            .profile_dir = "",
+            .headless = false,
+            .keep_warm = true,
+            .persist = false,
+            .browser_idle_ms = 1,
+            .broker_idle_ms = 1,
+        };
+        var browser = try zbrowser.cdp.BrowserManager.init(alloc, io, cfg, &guard);
+        defer browser.deinit();
+        var pool = zbrowser.workers.WorkerPool.init(alloc, io, cfg);
+        defer pool.deinit();
+
+        browser.connected.store(true, .release);
+        const should_exit = runHousekeeping(alloc, io, cfg, &browser, &pool, 0);
+        try std.testing.expect(!should_exit);
+        try std.testing.expect(browser.isConnected());
+    }
+
+    // 2. Disconnected + keep_warm=true + lock_file present -> skips ensureBrowser and does not exit
+    {
+        const cfg: zbrowser.types.BrokerConfig = .{
+            .req_dir = "",
+            .out_dir = "",
+            .profile_dir = "",
+            .lock_file = lock_path,
+            .headless = false,
+            .keep_warm = true,
+            .persist = false,
+            .browser_idle_ms = 1,
+            .broker_idle_ms = 1,
+        };
+        var browser = try zbrowser.cdp.BrowserManager.init(alloc, io, cfg, &guard);
+        defer browser.deinit();
+        var pool = zbrowser.workers.WorkerPool.init(alloc, io, cfg);
+        defer pool.deinit();
+
+        const should_exit = runHousekeeping(alloc, io, cfg, &browser, &pool, 0);
+        try std.testing.expect(!should_exit);
+        try std.testing.expect(!browser.isConnected());
+    }
+
+    // 3. Connected + keep_warm=false past browser_idle_ms -> stops browser (backward compatible)
+    {
+        const cfg: zbrowser.types.BrokerConfig = .{
+            .req_dir = "",
+            .out_dir = "",
+            .profile_dir = "",
+            .headless = true,
+            .keep_warm = false,
+            .persist = true,
+            .browser_idle_ms = 1,
+        };
+        var browser = try zbrowser.cdp.BrowserManager.init(alloc, io, cfg, &guard);
+        defer browser.deinit();
+        var pool = zbrowser.workers.WorkerPool.init(alloc, io, cfg);
+        defer pool.deinit();
+
+        browser.connected.store(true, .release);
+        const should_exit = runHousekeeping(alloc, io, cfg, &browser, &pool, 0);
+        try std.testing.expect(!should_exit);
+        try std.testing.expect(!browser.isConnected());
+    }
 }
