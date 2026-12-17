@@ -1,0 +1,57 @@
+# zbrowser configuration example
+# Load with: zbrowser --config /etc/zbrowser/config.toml
+# Every setting can also be overridden via ZBROWSER_* environment variables or CLI flags.
+
+# File-queue directories
+req_dir = "/var/lib/zbrowser/req"
+req_parent_dir = ""
+out_dir = "/var/lib/zbrowser/out"
+
+# Chrome / CDP settings
+chrome_bin = "/usr/bin/google-chrome-stable"
+chrome_wrapper = ""
+chrome_wrapper_user = ""
+chrome_log = "/var/log/zbrowser/chrome.log"
+cdp_port = 9303
+profile_dir = "/var/lib/zbrowser/profile"
+lock_file = ""
+
+# Allowed media/file roots for upload, imagegen, and codex workers
+upload_dir = "/var/lib/zbrowser/uploads-in"
+gen_dir = "/var/lib/zbrowser/generated-images"
+
+# Async worker settings (optional)
+codex_bin = "/usr/local/bin/codex"
+codex_work_dir = "/var/lib/zbrowser/work"
+codex_home = ""
+codex_roots = [
+  "/var/lib/zbrowser/work",
+  "/var/lib/zbrowser/data",
+]
+codex_model = "gpt-6.1-terra"
+codex_reasoning = "max"
+imagegen_model = "gpt-6.1-sol"
+imagegen_reasoning = "low"
+
+# Lifecycle and concurrency limits
+persist = true
+max_tabs = 3
+tab_idle_ms = 300000
+browser_idle_ms = 300000
+broker_idle_ms = 900000
+action_timeout_ms = 45000
+codex_max = 14
+codex_queue_max = 60
+codex_timeout_ms = 1800000
+imagegen_timeout_ms = 300000
+
+# Payload limits and TTL
+text_max = 15000
+snap_max = 20000
+req_max = 65536
+file_ttl_ms = 3600000
+
+# Security guards
+readonly_social = true
+block_private_net = true
+bot_active_pattern = ""
