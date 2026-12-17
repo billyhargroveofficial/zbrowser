@@ -429,10 +429,33 @@ pub const BrowserManager = struct {
 
         var tmp: [4096]u8 = undefined;
         var reader = stream.reader(self.io, &.{});
+        var content_length: ?usize = null;
+        var body_start: ?usize = null;
         while (resp.items.len < 65536) {
-            const n = reader.interface.readSliceShort(&tmp) catch break;
+            var vec = [_][]u8{&tmp};
+            const n = reader.interface.readVec(&vec) catch break;
             if (n == 0) break;
             resp.appendSlice(self.allocator, tmp[0..n]) catch return null;
+            if (body_start == null) {
+                if (std.mem.indexOf(u8, resp.items, "\r\n\r\n")) |sep| {
+                    body_start = sep + 4;
+                    var lines = std.mem.splitSequence(u8, resp.items[0..sep], "\r\n");
+                    while (lines.next()) |line| {
+                        if (std.mem.indexOfScalar(u8, line, ':')) |colon| {
+                            const hname = std.mem.trim(u8, line[0..colon], " \t");
+                            if (std.ascii.eqlIgnoreCase(hname, "Content-Length")) {
+                                const hval = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                                content_length = std.fmt.parseInt(usize, hval, 10) catch null;
+                            }
+                        }
+                    }
+                }
+            }
+            if (body_start) |bs| {
+                if (content_length) |cl| {
+                    if (resp.items.len - bs >= cl) break;
+                }
+            }
         }
 
         const sep = std.mem.indexOf(u8, resp.items, "\r\n\r\n") orelse return null;
